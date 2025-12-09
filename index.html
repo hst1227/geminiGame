@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>AR Gesture Shooter</title>
+    
+    <!-- Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- MediaPipe Hands (Version Locked) -->
+    <script src="https://unpkg.com/@mediapipe/hands@0.4.1646424915/hands.js"></script>
+    <script src="https://unpkg.com/@mediapipe/camera_utils/camera_utils.js"></script>
+
+    <style>
+        /* Dark virtual background since we aren't using full-screen video anymore */
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background: radial-gradient(circle at center, #1a1a2e, #000); 
+            font-family: 'Courier New', Courier, monospace; 
+        }
+        
+        /* Video - Small HUD Window (Picture-in-Picture) */
+        #input_video { 
+            position: absolute; 
+            top: 20px; 
+            right: 20px; 
+            width: 280px; 
+            height: auto; /* Maintain aspect ratio */
+            border: 2px solid #0ff;
+            border-radius: 8px;
+            box-shadow: 0 0 20px rgba(0, 255, 255, 0.2);
+            object-fit: cover; 
+            z-index: 20; /* On top of everything */
+            transform: scaleX(-1); /* Mirror effect */
+            display: block;
+        }
+        
+        /* Three.js Canvas - Full Screen Game Layer */
+        #output_canvas { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            z-index: 1; /* Above background, below UI */
+        }
+        
+        /* UI Overlay - Layer 2 */
+        #ui-layer { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            z-index: 10; pointer-events: none; 
+        }
+        
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #0ff; font-size: 24px; text-align: center; background: rgba(0,0,0,0.8); padding: 20px; border: 1px solid #0ff;
+            z-index: 30;
+        }
+
+        .score-board {
+            position: absolute; top: 20px; left: 20px;
+            color: #0ff; font-size: 20px; font-weight: bold; text-shadow: 0 0 5px #0ff;
+        }
+
+        .hit-text {
+            position: absolute; color: #ff0; font-weight: bold; font-size: 24px;
+            animation: floatUp 0.8s ease-out forwards; text-shadow: 0 0 5px red; pointer-events: none;
+        }
+        
+        .miss-text {
+            position: absolute; color: #ccc; font-weight: bold; font-size: 18px;
+            animation: floatUp 0.5s ease-out forwards; pointer-events: none;
+        }
+
+        @keyframes floatUp {
+            0% { opacity: 1; transform: translateY(0) scale(1); }
+            100% { opacity: 0; transform: translateY(-50px) scale(1.5); }
+        }
+
+        #instructions {
+            position: absolute; bottom: 20px; width: 100%; text-align: center;
+            color: rgba(255, 255, 255, 0.9); font-size: 14px;
+            pointer-events: none;
+            background: rgba(0,0,0,0.5);
+            padding: 10px;
+        }
+        
+        /* Label for the camera preview */
+        #cam-label {
+            position: absolute;
+            top: 20px; right: 285px; /* Positioned near video */
+            color: #0ff; font-size: 12px;
+            z-index: 20;
+            text-shadow: 0 0 2px #000;
+        }
+    </style>
+<link rel="stylesheet" href="/index.css">
+</head>
+<body>
+
+    <!-- Webcam Input: Small HUD window -->
+    <div id="cam-label">SENSOR INPUT</div>
+    <video id="input_video" playsinline webkit-playsinline muted autoplay></video>
+    
+    <!-- Game Output: Full Screen -->
+    <canvas id="output_canvas"></canvas>
+
+    <!-- UI -->
+    <div id="ui-layer">
+        <div id="loading">INITIALIZING SYSTEM...<br><small>Loading AI Model (v0.4.164)</small></div>
+        <div class="score-board">KILLS: <span id="score">0</span></div>
+        <div id="instructions">
+            GESTURE CONTROL:<br>
+            Aim with INDEX FINGER (Maps to full screen)<br>
+            Fire by dropping THUMB
+        </div>
+    </div>
+
+    <script>
+        // --- CONFIGURATION ---
+        const MP_VERSION = '0.4.1646424915'; 
+        
+        const ENEMY_COUNT = 4;
+        const SPAWN_RADIUS = 12;
+        const RETICLE_SENSITIVITY = 0.2; 
+        const MAGNETISM_THRESHOLD = 0.15; 
+
+        // --- GLOBALS ---
+        let scene, camera, renderer;
+        let enemyMesh, enemies = [];
+        let laserLine, reticleMesh;
+        let score = 0;
+        
+        // Hand State
+        let handVisible = false;
+        let isTriggered = false;
+        let lastTriggerState = false;
+        let smoothedAim = { x: 0, y: 0 };
+        
+        // Audio Context
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+        // --- AUDIO SYSTEM ---
+        function playSound(type) {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            const now = audioCtx.currentTime;
+            
+            if (type === 'shoot') {
+                osc.type = 'sawtooth';
+                osc.frequency.setValueAtTime(1200, now);
+                osc.frequency.exponentialRampToValueAtTime(300, now + 0.15);
+                gain.gain.setValueAtTime(0.2, now);
+                gain.gain.exponentialRampToValueAtTime(0.01, now + 0.15);
+                osc.start(now);
+                osc.stop(now + 0.15);
+            } else if (type === 'hit') {
+                osc.type = 'square';
+                osc.frequency.setValueAtTime(200, now);
+                osc.frequency.linearRampToValueAtTime(100, now + 0.1);
+                gain.gain.setValueAtTime(0.3, now);
+                gain.gain.exponentialRampToValueAtTime(0.01, now + 0.15);
+                osc.start(now);
+                osc.stop(now + 0.15);
+            }
+        }
+
+        // --- THREE.JS SETUP ---
+        function initThree() {
+            const canvas = document.getElementById('output_canvas');
+            scene = new THREE.Scene();
+            
+            // Fog for depth
+            scene.fog = new THREE.FogExp2(0x000000, 0.08);
+            
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.z = 5;
+
+            // Render Settings
+            renderer = new THREE.WebGLRenderer({ canvas: canvas, alpha: true, antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            // Transparent clear color to see body gradient background
+            renderer.setClearColor(0x000000, 0); 
+
+            // Environment
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
+            scene.add(ambientLight);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            dirLight.position.set(5, 5, 5);
+            scene.add(dirLight);
+
+            // Add Grid Floor (Since we removed AR video background, we need reference)
+            const gridHelper = new THREE.GridHelper(50, 50, 0x333333, 0x111111);
+            gridHelper.position.y = -4;
+            gridHelper.rotation.x = 0; // Flat floor relative to camera looking forward
+            scene.add(gridHelper);
+
+            // 1. Enemy Mesh (Glowing Torus)
+            const geometry = new THREE.TorusGeometry(0.6, 0.2, 8, 20);
+            const material = new THREE.MeshPhongMaterial({ 
+                color: 0xff3333, 
+                shininess: 100,
+                emissive: 0x550000 
+            });
+            enemyMesh = new THREE.Mesh(geometry, material);
+
+            // 2. Laser Line
+            const laserGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,-2,0), new THREE.Vector3(0,0,-10)]);
+            const laserMat = new THREE.LineBasicMaterial({ color: 0x00ffff, transparent: true, opacity: 0.6, linewidth: 2 });
+            laserLine = new THREE.Line(laserGeo, laserMat);
+            laserLine.frustumCulled = false;
+            scene.add(laserLine);
+
+            // 3. Reticle
+            const reticleGeo = new THREE.RingGeometry(0.12, 0.15, 16);
+            const reticleMat = new THREE.MeshBasicMaterial({ color: 0x00ff00, side: THREE.DoubleSide, transparent: true, opacity: 0.8 });
+            reticleMesh = new THREE.Mesh(reticleGeo, reticleMat);
+            scene.add(reticleMesh);
+
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+        }
+
+        // --- GAME LOGIC ---
+        function spawnEnemy() {
+            if (enemies.length >= ENEMY_COUNT) return;
+
+            const enemy = enemyMesh.clone();
+            
+            // Random pos
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos(2 * Math.random() - 1);
+            
+            let z = SPAWN_RADIUS * Math.cos(phi);
+            if (z > -2) z = -5; 
+
+            enemy.position.x = SPAWN_RADIUS * Math.sin(phi) * Math.cos(theta);
+            enemy.position.y = SPAWN_RADIUS * Math.sin(phi) * Math.sin(theta);
+            enemy.position.z = z;
+            
+            enemy.lookAt(camera.position);
+            
+            enemy.userData = { 
+                speed: 0.03 + Math.random() * 0.04, 
+                wobble: Math.random() * Math.PI 
+            };
+            
+            scene.add(enemy);
+            enemies.push(enemy);
+        }
+
+        function updateEnemies() {
+            while(enemies.length < ENEMY_COUNT) spawnEnemy();
+
+            const time = Date.now() * 0.001;
+
+            for (let i = enemies.length - 1; i >= 0; i--) {
+                const e = enemies[i];
+                
+                const dir = new THREE.Vector3(0,0,0).sub(e.position).normalize();
+                e.position.add(dir.multiplyScalar(e.userData.speed));
+                
+                e.position.x += Math.sin(time * 2 + e.userData.wobble) * 0.01;
+                e.position.y += Math.cos(time * 3 + e.userData.wobble) * 0.01;
+
+                e.rotation.z += 0.1; 
+                e.rotation.x += 0.02;
+
+                if (e.position.length() < 2) {
+                    scene.remove(e);
+                    enemies.splice(i, 1);
+                }
+            }
+        }
+
+        function createFloatingText(text, x, y, type) {
+            const el = document.createElement('div');
+            el.textContent = text;
+            el.className = type === 'hit' ? 'hit-text' : 'miss-text';
+            x = Math.max(20, Math.min(window.innerWidth - 50, x));
+            y = Math.max(20, Math.min(window.innerHeight - 50, y));
+            
+            el.style.left = x + 'px';
+            el.style.top = y + 'px';
+            document.getElementById('ui-layer').appendChild(el);
+            setTimeout(() => el.remove(), 1000);
+        }
+
+        function checkShooting(aimVec) {
+            if (!handVisible) return;
+
+            if (isTriggered && !lastTriggerState) {
+                playSound('shoot');
+                
+                const raycaster = new THREE.Raycaster();
+                raycaster.setFromCamera(aimVec, camera);
+                
+                const intersects = raycaster.intersectObjects(enemies);
+                
+                if (intersects.length > 0) {
+                    const hitObj = intersects[0].object;
+                    playSound('hit');
+                    
+                    const vector = hitObj.position.clone().project(camera);
+                    const tx = (vector.x + 1) / 2 * window.innerWidth;
+                    const ty = (-vector.y + 1) / 2 * window.innerHeight;
+                    createFloatingText("HIT!", tx, ty, 'hit');
+
+                    scene.remove(hitObj);
+                    enemies = enemies.filter(e => e !== hitObj);
+                    score++;
+                    document.getElementById('score').textContent = score;
+                } else {
+                    const tx = (aimVec.x + 1) / 2 * window.innerWidth;
+                    const ty = (-aimVec.y + 1) / 2 * window.innerHeight;
+                    createFloatingText("MISS", tx, ty, 'miss');
+                }
+                
+                reticleMesh.scale.set(1.5, 1.5, 1.5);
+                setTimeout(() => {
+                    if(reticleMesh) reticleMesh.scale.set(1, 1, 1);
+                }, 100);
+            }
+            lastTriggerState = isTriggered;
+        }
+
+        // --- MEDIAPIPE ---
+        function initMediaPipe() {
+            const videoElement = document.getElementById('input_video');
+            const loading = document.getElementById('loading');
+
+            const hands = new Hands({
+                locateFile: (file) => {
+                    return `https://unpkg.com/@mediapipe/hands@${MP_VERSION}/${file}`;
+                }
+            });
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults((results) => {
+                loading.style.display = 'none';
+                processHandResults(results);
+            });
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 640, // Lower res sufficient for small window
+                height: 480
+            });
+            
+            cameraUtils.start()
+                .then(() => console.log("Camera started"))
+                .catch(err => {
+                    loading.innerHTML = `CAMERA ERROR:<br>${err.message}`;
+                    loading.style.color = "red";
+                });
+        }
+
+        function processHandResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                handVisible = true;
+                const landmarks = results.multiHandLandmarks[0];
+
+                const indexTip = landmarks[8];
+                const indexMCP = landmarks[5]; 
+                const thumbTip = landmarks[4];
+
+                // Map 0-1 video coords to -1 to 1 screen space
+                // Even though video is small, we want full screen control
+                const ndcX = (1 - indexTip.x) * 2 - 1; 
+                const ndcY = -(indexTip.y * 2 - 1); 
+
+                smoothedAim.x += (ndcX - smoothedAim.x) * RETICLE_SENSITIVITY;
+                smoothedAim.y += (ndcY - smoothedAim.y) * RETICLE_SENSITIVITY;
+
+                const dx = thumbTip.x - indexMCP.x;
+                const dy = thumbTip.y - indexMCP.y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                
+                isTriggered = (dist < 0.11);
+                
+                updateAR();
+
+            } else {
+                handVisible = false;
+                if(reticleMesh) reticleMesh.visible = false;
+                if(laserLine) laserLine.visible = false;
+            }
+        }
+
+        function updateAR() {
+            if (!handVisible) return;
+
+            let targetAim = new THREE.Vector2(smoothedAim.x, smoothedAim.y);
+            let closestDist = MAGNETISM_THRESHOLD;
+            let lockedEnemy = null;
+
+            enemies.forEach(enemy => {
+                const screenPos = enemy.position.clone().project(camera);
+                if (screenPos.z < 1) {
+                    const dist = new THREE.Vector2(screenPos.x, screenPos.y).distanceTo(targetAim);
+                    if (dist < closestDist) {
+                        closestDist = dist;
+                        lockedEnemy = enemy;
+                    }
+                }
+            });
+
+            if (lockedEnemy) {
+                const snapPos = lockedEnemy.position.clone().project(camera);
+                targetAim.lerp(new THREE.Vector2(snapPos.x, snapPos.y), 0.3);
+                reticleMesh.material.color.setHex(0xff0000); 
+            } else {
+                reticleMesh.material.color.setHex(0x00ff00);
+            }
+
+            const raycaster = new THREE.Raycaster();
+            raycaster.setFromCamera(targetAim, camera);
+            
+            const reticlePos = new THREE.Vector3().copy(raycaster.ray.origin).add(raycaster.ray.direction.multiplyScalar(4));
+            reticleMesh.position.copy(reticlePos);
+            reticleMesh.lookAt(camera.position);
+            reticleMesh.visible = true;
+
+            // Update Laser to originate from "Hand" position
+            // Since we don't have true hand depth, we approximate from bottom-center or side
+            const laserStart = new THREE.Vector3(targetAim.x * 0.5 + 0.5, -2, 2).unproject(camera);
+            
+            const posAttr = laserLine.geometry.attributes.position;
+            posAttr.setXYZ(0, laserStart.x, laserStart.y, laserStart.z);
+            posAttr.setXYZ(1, reticlePos.x, reticlePos.y, reticlePos.z);
+            posAttr.needsUpdate = true;
+            laserLine.visible = true;
+
+            checkShooting(targetAim);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            if(scene) {
+                updateEnemies();
+                renderer.render(scene, camera);
+            }
+        }
+
+        window.onload = () => {
+            initThree();
+            initMediaPipe();
+            animate();
+        };
+
+    </script>
+<script type="module" src="/index.tsx"></script>
+</body>
+</html>
